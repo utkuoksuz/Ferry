@@ -1,0 +1,3 @@
+#include <windows.h>
+#include "version.rc.inc"
+150 RCDATA "../dist/windows/installed/Ferry.exe"

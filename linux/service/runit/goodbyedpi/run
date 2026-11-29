@@ -1,4 +1,0 @@
-#!/bin/sh
-exec 2>&1
-export GDPI_PROGRAMS=/etc/DPIGate/ProgramFilters
-exec /usr/local/lib/DPIGate/start.sh --no-tray --foreground

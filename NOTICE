@@ -1,68 +1,30 @@
-DPIGate
-=======
+Ferry
+=====
 
-DPIGate was published as GoodByeDPI-Plus (versions 1.0.0 to 2.0.0) before
-the rename; DPIGate restarts version numbering at 1.0.0.
+Copyright 2026 Utku Öksüz
 
-This project is a derivative work of GoodbyeDPI by ValdikSS
-(https://github.com/ValdikSS/GoodbyeDPI), licensed under the
-Apache License, Version 2.0.
+Ferry is a derivative work of DPIGate by Selman Sönmez
+(https://github.com/MSelmanSonmez/DPIGate), which was published as
+GoodByeDPI-Plus before its rename. DPIGate is in turn a derivative work of
+GoodbyeDPI by ValdikSS (https://github.com/ValdikSS/GoodbyeDPI). Both are
+licensed under the Apache License, Version 2.0.
 
-The following files were modified from the original GoodbyeDPI source:
-  - windows/goodbyedpi.c      — added --only-programs / --debug-proc flags
-                                and per-program gate logic
-  - windows/Makefile          — added -liphlpapi for GetExtendedTcpTable
+  DPIGate
+  Copyright 2026 Selman Sönmez
 
-The following files were added:
-  - windows/proctrack.c       — per-program 5-tuple→PID→exe→whitelist tracker
-                                with WinDivert FLOW layer integration, hot-reload
-                                watcher thread, and connection seeding
-  - windows/proctrack.h       — public API for the per-program tracker
-  - windows/programs.txt      — default whitelist (editable)
-  - windows/start.ps1         — PowerShell launcher with DNS redirect config
-  - windows/install.ps1       — Start Menu shortcut installer with tray launch
-  - windows/uninstall.ps1     — removes shortcut, scheduled tasks, and processes
-  - windows/setup.iss         — Inno Setup installer script
-  - .github/                  — GitHub Actions CI workflow and issue templates
-  - README.md                 — project documentation
-
-
-The Linux port lives in the linux/ directory. The engine files below are
-ports of the original GoodbyeDPI sources (same algorithms, WinDivert calls
-replaced with NFQUEUE/raw-socket equivalents):
-
-  - linux/goodbyedpi.c     — port of windows/goodbyedpi.c
-  - linux/checksum.c       — replaces WinDivert's checksum helper; has no
-                             windows/ counterpart (on Windows the checksum
-                             work is done by WinDivertHelperCalcChecksums)
-  - linux/blackwhitelist.c — port of windows/blackwhitelist.c
-  - linux/ttltrack.c       — port of windows/ttltrack.c
-  - linux/fakepackets.c    — port of windows/fakepackets.c
-  - linux/dnsredir.c       — port of windows/dnsredir.c
-
-Added for the Linux port:
-
-  - linux/packet_io_linux.c/.h — NFQUEUE capture/modify/reinject
-  - linux/proctrack_linux.c/.h  — per-program 5-tuple→PID tracker (sock_diag)
-  - linux/rawsend_linux.c/.h    — raw-socket fake packet sender
-  - linux/utils/getline.c/.h, repl_str.c/.h, uthash.h — bundled utility sources
-  - linux/start.sh, kill.sh, reaper.sh, tray-launcher.sh, tray.py,
-    dns_detect.py, installer-gui.py, install.sh, uninstall.sh, vm-diag.sh,
-    lib/platform.sh, lib/wizard-zenity.sh, scripts/ — launchers, the
-    graphical setup wizard, installer/uninstaller, diagnostics and the
-    cross-distro portability layer
-  - docs/linux-port-notes.md, docs/vm-diagnostics.md — Linux design and
-    diagnostics notes
-
-The startup-script concept was inspired by keift/goodbyedpi
-(https://github.com/keift/goodbyedpi).
+Ferry retains GoodbyeDPI's native TCP splitting in windows/goodbyedpi.c.
+The fake ClientHello in windows/app/tls_decoy.c and its sequence adjustment
+come from GoodbyeDPI. The Discord TTL decoy follows the default configuration
+of GoodbyeDPI-Turkey by cagritaskn (https://github.com/cagritaskn/GoodbyeDPI-Turkey).
+The process tracker in windows/proctrack.c, the frontend, service,
+installer, and native DNS management in windows/app/ were written for the
+Windows rewrite and modified for Ferry. Ferry removed DPIGate's Linux and
+macOS ports.
 
 WinDivert (https://github.com/basil00/Divert) by basil00 is bundled
-as pre-built binaries (WinDivert.dll, WinDivert*.sys) under the
-windows/x86/ and windows/x86_64/ directories and is used under its
-LGPL/MIT license.
-
-Copyright 2026 Selman Sönmez
+as the unmodified official 2.2.2-A x64 DLL and signed driver in
+windows/vendor/. This distribution uses the LGPL v3 option. The upstream
+license and corresponding source archive are bundled with the binaries.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -75,11 +37,3 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
-The macOS port (macos/) bundles ByeDPI by hufrea
-(https://github.com/hufrea/byedpi), licensed under the MIT License
-(Copyright (c) 2024 hufrea; full text in macos/byedpi/LICENSE). The sources in
-macos/byedpi/ are upstream files (commit e268477, see macos/byedpi/UPSTREAM)
-except as noted there. Modified for DPIGate: macos/byedpi/proxy.c (name
-resolution now goes through the added macos/byedpi/dns_resolver.c/.h). macos/Makefile builds them into a universal SOCKS5
-proxy binary.

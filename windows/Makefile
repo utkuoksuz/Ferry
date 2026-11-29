@@ -1,60 +1,85 @@
-ifndef MSYSTEM
-	CPREFIX = x86_64-w64-mingw32-
-endif
+CROSS ?= x86_64-w64-mingw32-
+CC = $(CROSS)gcc
+WINDRES = $(CROSS)windres
+WINDRESFLAGS += --codepage=65001
+BUILD = ../dist/windows
+TARGET = $(BUILD)/Ferry.exe
+INSTALLED = $(BUILD)/installed/Ferry.exe
+PACKAGE_OBJECTS = $(addprefix $(BUILD)/app/,package.o common.o startup.o load_config.o)
 
-WINDIVERTHEADERS = ../../../include
-WINDIVERTLIBS = ../../binary
-MINGWLIB = /usr/x86_64-w64-mingw32/lib/
+CPPFLAGS += -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0a00 -D_FORTIFY_SOURCE=2 \
+             -DWIN32_LEAN_AND_MEAN -Ivendor -I$(BUILD)
+CFLAGS += -std=c11 -O2 -Wall -Wextra -Wformat=2 -Werror \
+          -fstack-protector-strong -ffile-prefix-map=$(CURDIR)=windows -MMD -MP
+LDFLAGS += -static -municode -mwindows -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp
+LDLIBS += -ladvapi32 -lbcrypt -lcomctl32 -lcomdlg32 -ldwmapi -lgdi32 -liphlpapi \
+          -lnetapi32 -lole32 -lshell32 -luuid -luxtheme -lversion -lws2_32
 
-TARGET = goodbyedpi.exe
-# Linking SSP does not work for some reason, the executable doesn't start.
-#LIBS = -L$(WINDIVERTLIBS) -Wl,-Bstatic -lssp -Wl,-Bdynamic -lWinDivert -lws2_32
-LIBS = -L$(WINDIVERTLIBS) -lWinDivert -lws2_32 -liphlpapi -l:libssp.a
-CC = $(CPREFIX)gcc
+CORE = app/common.c app/load_config.c app/resources.c app/tls_decoy.c app/hops.c \
+       goodbyedpi.c proctrack.c
+SOURCE = $(CORE) app/startup.c app/main.c app/setup.c app/service.c app/ipc.c app/dns.c app/ui.c app/ui_dialogs.c
+OBJECTS = $(SOURCE:%.c=$(BUILD)/%.o)
+VENDOR = vendor/WinDivert.dll vendor/WinDivert64.sys vendor/WinDivert-source.zip vendor/LICENSE vendor/windivert.h
+RESDATA = $(VENDOR) ../LICENSE ../NOTICE
 
-CCWINDRES = $(CPREFIX)windres
-ifeq (, $(shell which $(CPREFIX)windres))
-	CCWINDRES = windres
-endif
+.PHONY: all verify test-binary clean
+all: verify $(TARGET)
 
-CFLAGS = -std=c99 -pie -fPIE -pipe -I$(WINDIVERTHEADERS) -L$(WINDIVERTLIBS) \
-         -O2 -D_FORTIFY_SOURCE=2 -fstack-protector \
-         -Wall -Wextra -Wpedantic -Wformat=2 -Wformat-overflow=2 -Wformat-truncation=2 \
-         -Wformat-security -Wno-format-nonliteral -Wshadow -Wstrict-aliasing=1 \
-         -Wnull-dereference -Warray-bounds=2 -Wimplicit-fallthrough=3 \
-         -Wstringop-overflow=4 \
-         -Wformat-signedness -Wstrict-overflow=2 -Wcast-align=strict \
-         -Wfloat-equal -Wcast-align -Wsign-conversion \
-         #-fstack-protector-strong
-LDFLAGS = -fstack-protector -Wl,-O1,-pie,--dynamicbase,--nxcompat,--sort-common,--as-needed \
--Wl,--disable-auto-image-base
+verify:
+	cd vendor && sha256sum --check SHA256SUMS
 
-ifdef BIT64
-	LDFLAGS += -Wl,--high-entropy-va -Wl,--pic-executable,-e,mainCRTStartup
-else
-	CFLAGS += -m32
-	LDFLAGS += -Wl,--pic-executable,-e,_mainCRTStartup -m32
-endif
+$(BUILD)/resource_hashes.h: app/make_hashes.py vendor/SHA256SUMS $(RESDATA) | verify
+	mkdir -p $(@D)
+	python3 app/make_hashes.py > $@
 
-.PHONY: default all clean
+$(BUILD)/%.o: %.c $(BUILD)/resource_hashes.h
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-default: $(TARGET)
-all: default
+$(BUILD)/resources.o: app/Ferry.rc app/Ferry.manifest app/version.rc.inc icon.ico $(RESDATA)
+	mkdir -p $(@D)
+	$(WINDRES) $(WINDRESFLAGS) -I. $< $@
 
-OBJECTS = $(patsubst %.c, %.o, $(wildcard *.c utils/*.c)) goodbyedpi-rc.o
-HEADERS = $(wildcard *.h utils/*.h)
+$(INSTALLED): $(OBJECTS) $(BUILD)/resources.o
+	mkdir -p $(@D)
+	$(CC) $(LDFLAGS) -s $^ $(LDLIBS) -o $@
 
-%.o: %.c $(HEADERS)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/package_hash.h: app/package_hash.py $(INSTALLED)
+	python3 app/package_hash.py $(INSTALLED) > $@
 
-goodbyedpi-rc.o:
-	$(CCWINDRES) goodbyedpi-rc.rc goodbyedpi-rc.o
+$(BUILD)/app/package.o: $(BUILD)/package_hash.h
 
-.PRECIOUS: $(TARGET) $(OBJECTS)
+$(BUILD)/package-resources.o: app/package.rc app/version.rc.inc app/Ferry.manifest icon.ico $(INSTALLED)
+	$(WINDRES) $(WINDRESFLAGS) -I. $< $@
 
-$(TARGET): $(OBJECTS)
-	$(CC) $(OBJECTS) $(LDFLAGS) $(LIBS) -s -o $@
+$(TARGET): $(PACKAGE_OBJECTS) $(BUILD)/package-resources.o
+	$(CC) $(LDFLAGS) -s $^ $(LDLIBS) -o $@
+
+test-binary: verify $(BUILD)/tests/unit.exe $(BUILD)/tests/ui-layout.exe
+
+$(BUILD)/tests/unit.exe: $(CORE) tests/unit.c $(BUILD)/resources.o $(BUILD)/resource_hashes.h
+	mkdir -p $(@D)
+	cp vendor/WinDivert.dll vendor/WinDivert64.sys $(@D)
+	$(CC) $(CPPFLAGS) -DFERRY_TEST $(filter-out -MMD -MP,$(CFLAGS)) \
+	    $(LDFLAGS) -mconsole $(filter %.c %.o,$^) $(LDLIBS) -o $@
+
+$(BUILD)/tests/ui-layout.exe: tests/ui_layout.c app/ui.h app/ferry.h $(BUILD)/resources.o
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(filter-out -MMD -MP,$(CFLAGS)) \
+	    $(LDFLAGS) -mconsole $(filter %.c %.o,$^) -lcomctl32 -o $@
 
 clean:
-	-rm -f *.o utils/*.o
-	-rm -f $(TARGET)
+	rm -rf $(BUILD)
+
+-include $(OBJECTS:.o=.d) $(BUILD)/app/package.d
+
+.PHONY: integration-binaries
+integration-binaries: $(BUILD)/tests/probe.exe $(BUILD)/tests/fixture.exe
+
+$(BUILD)/tests/probe.exe: tests/probe.c $(addprefix $(BUILD)/app/,common.o setup.o resources.o dns.o ipc.o load_config.o)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(filter-out -MMD -MP,$(CFLAGS)) $(LDFLAGS) -mconsole $^ $(LDLIBS) -o $@
+
+$(BUILD)/tests/fixture.exe: tests/fixture.c $(addprefix $(BUILD)/app/,common.o load_config.o)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(filter-out -MMD -MP,$(CFLAGS)) $(LDFLAGS) -mconsole $^ $(LDLIBS) -o $@

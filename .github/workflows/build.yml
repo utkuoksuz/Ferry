@@ -1,90 +1,54 @@
-name: Build DPIGate
+name: Windows build and tests
 
 on:
   push:
-    paths:
-      - 'windows/**'
-      - '.github/workflows/build.yml'
+    paths: ['windows/**', 'LICENSE', 'NOTICE', '.github/workflows/build.yml']
   pull_request:
-    paths:
-      - 'windows/**'
+    paths: ['windows/**', 'LICENSE', 'NOTICE', '.github/workflows/build.yml']
   workflow_dispatch:
 
-env:
-  WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-A.zip
-  WINDIVERT_NAME: WinDivert-2.2.0-A.zip
-  WINDIVERT_BASENAME: WinDivert-2.2.0-A
-  WINDIVERT_SHA256: 2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Declare short commit variable
-        id: vars
+      - name: Install x64 cross-compiler
         run: |
-          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-
-      - name: Install MinGW-w64
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - name: Build and verify pinned dependencies
+        run: make -C windows -j2 all test-binary integration-binaries
+      - name: Verify reproducibility
         run: |
-          sudo rm -f /var/lib/man-db/auto-update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive XZ_DEFAULTS="-T0" XZ_OPT="-T0" apt-get install -y --no-install-recommends gcc-mingw-w64
-
-      - name: Download WinDivert from cache
-        id: windivert-cache
-        uses: actions/cache@v4
+          cp dist/windows/Ferry.exe /tmp/ferry-first.exe
+          make -C windows clean
+          make -C windows -j2 all test-binary integration-binaries
+          cmp /tmp/ferry-first.exe dist/windows/Ferry.exe
+      - uses: actions/upload-artifact@v4
         with:
-          path: ${{ env.WINDIVERT_NAME }}
-          key: ${{ env.WINDIVERT_SHA256 }}
-
-      - name: Download WinDivert from the website
-        if: steps.windivert-cache.outputs.cache-hit != 'true'
-        run: wget ${{ env.WINDIVERT_URL }}
-
-      # Runs unconditionally, including on a cache hit: an actions/cache entry is
-      # writable from any branch, so a restored archive is no more trusted than a
-      # downloaded one and must be verified before it is unpacked.
-      - name: Verify WinDivert checksum
-        run: echo "${{ env.WINDIVERT_SHA256 }}  ${{ env.WINDIVERT_NAME }}" | sha256sum -c -
-
-      - name: Unpack WinDivert
-        run: unzip ${{ env.WINDIVERT_NAME }}
-
-      - name: Compile x86_64
-        run: >
-          cd windows && make clean &&
-          make CPREFIX=x86_64-w64-mingw32- BIT64=1
-          WINDIVERTHEADERS=../${{ env.WINDIVERT_BASENAME }}/include
-          WINDIVERTLIBS=../${{ env.WINDIVERT_BASENAME }}/x64 -j4
-
-      - name: Prepare x86_64 directory
-        run: |
-          mkdir goodbyedpi_x86_64_${{ steps.vars.outputs.sha_short }}
-          cp windows/goodbyedpi.exe ${{ env.WINDIVERT_BASENAME }}/x64/*.{dll,sys} goodbyedpi_x86_64_${{ steps.vars.outputs.sha_short }}
-
-      - name: Upload output file x86_64
-        uses: actions/upload-artifact@v4
+          name: windows-test-binaries
+          path: dist/windows/tests/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
-          name: goodbyedpi_x86_64_${{ steps.vars.outputs.sha_short }}
-          path: goodbyedpi_x86_64_${{ steps.vars.outputs.sha_short }}
+          name: Ferry-windows-x64
+          path: dist/windows/Ferry.exe
+          if-no-files-found: error
 
-      - name: Compile i686
-        run: >
-          cd windows && make clean &&
-          make CPREFIX=i686-w64-mingw32-
-          WINDIVERTHEADERS=../${{ env.WINDIVERT_BASENAME }}/include
-          WINDIVERTLIBS=../${{ env.WINDIVERT_BASENAME }}/x86 -j4
-
-      - name: Prepare x86 directory
-        run: |
-          mkdir goodbyedpi_x86_${{ steps.vars.outputs.sha_short }}
-          cp windows/goodbyedpi.exe ${{ env.WINDIVERT_BASENAME }}/x86/*.{dll,sys} goodbyedpi_x86_${{ steps.vars.outputs.sha_short }}
-
-      - name: Upload output file x86
-        uses: actions/upload-artifact@v4
+  windows-unit:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          name: goodbyedpi_x86_${{ steps.vars.outputs.sha_short }}
-          path: goodbyedpi_x86_${{ steps.vars.outputs.sha_short }}
+          name: windows-test-binaries
+      - name: Run native Windows unit tests
+        shell: pwsh
+        run: |
+          .\unit.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\ui-layout.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

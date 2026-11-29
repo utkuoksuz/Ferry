@@ -1,56 +1,13 @@
-# Build artifacts
+# Build output
 *.o
 dist/
-windows/setup/*
-# ...but track the built installer. Note the pattern: a bare "windows/setup/"
-# excludes the directory itself, and git cannot re-include a file from an
-# excluded directory - so the contents are ignored instead, then negated.
-!windows/setup/DPIGate-*-setup.exe
-windows/goodbyedpi.exe
 
-# Inno Setup's own downloaded installer, if it is kept next to the repo
-innosetup-*.exe
-
-# Linux port build artifacts
-linux/goodbyedpi
-linux/bypass_test
-linux/proctrack_test
-linux/checksum_test
-linux/rawsend_test
-linux/smoke_test
-linux/__pycache__/
-
-# Runtime logs
-debug*.txt
-run*.txt
-std*.txt
-test*.txt
-
-# Backups
-*.orig-backup
-*.bak
-
-# OS
-Thumbs.db
-Desktop.ini
-
-# Internal dev files
-STATUS.md
-
-# make-dist.sh output tarball (written to the repo root)
-/dpigate-*.tar.gz
-/dpigate-linux*.tar.gz
-
-# Python bytecode (anywhere, not just linux/)
-__pycache__/
-*.py[cod]
-
-# More OS cruft / editor + patch leftovers
-.DS_Store
+# Editor and OS leftovers
 *.orig
 *.rej
+*.bak
 *~
 *.swp
-
-# macOS port build output
-macos/build/
+.DS_Store
+Thumbs.db
+Desktop.ini
