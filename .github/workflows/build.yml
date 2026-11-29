@@ -13,12 +13,17 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # Distribution MinGW-w64 headers on Ubuntu 24.04 predate APIs Ferry uses.
+    # Arch provides the current toolchain, the same one used for development.
+    container: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v4
       - name: Install x64 cross-compiler
+        run: pacman -Syu --noconfirm --needed mingw-w64-gcc python git
+      - uses: actions/checkout@v4
+      - name: Show toolchain
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          x86_64-w64-mingw32-gcc --version | head -n 1
+          pacman -Q mingw-w64-gcc mingw-w64-headers mingw-w64-binutils mingw-w64-crt
       - name: Build and verify pinned dependencies
         run: make -C windows -j2 all test-binary integration-binaries
       - name: Verify reproducibility

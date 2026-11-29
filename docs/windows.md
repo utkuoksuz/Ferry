@@ -58,7 +58,7 @@ Choose **Settings → Uninstall** or **Settings → Apps → Installed apps → 
 
 ## Build
 
-Use GNU Make, Python 3 and x86-64 MinGW-w64 GCC, binutils and headers. On Windows, an MSYS2 cross-build uses the same makefile with the x86-64 target tools on `PATH`. On Ubuntu, install `gcc-mingw-w64-x86-64`.
+Use GNU Make, Python 3 and x86-64 MinGW-w64 GCC, binutils and headers. On Windows, an MSYS2 cross-build uses the same makefile with the x86-64 target tools on `PATH`. On Arch, install `mingw-w64-gcc`, which CI also uses. Ubuntu 24.04's MinGW-w64 headers are too old to build Ferry.
 
 ```sh
 make -C windows -j2 all test-binary integration-binaries
