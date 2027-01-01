@@ -7,7 +7,7 @@
 #include <stddef.h>
 
 #define PRODUCT L"Ferry"
-#define VERSION L"1.0.0"
+#define VERSION L"1.1.0"
 #define SERVICE_NAME L"Ferry.Service"
 #define PIPE_NAME L"\\\\.\\pipe\\Ferry.Service.v1"
 #define INSTALL_FOLDER L"Ferry"
