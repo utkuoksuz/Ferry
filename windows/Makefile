@@ -13,11 +13,11 @@ CFLAGS += -std=c11 -O2 -Wall -Wextra -Wformat=2 -Werror \
           -fstack-protector-strong -ffile-prefix-map=$(CURDIR)=windows -MMD -MP
 LDFLAGS += -static -municode -mwindows -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp
 LDLIBS += -ladvapi32 -lbcrypt -lcomctl32 -lcomdlg32 -ldwmapi -lgdi32 -liphlpapi \
-          -lnetapi32 -lole32 -lshell32 -luuid -luxtheme -lversion -lws2_32
+          -lnetapi32 -lole32 -lshell32 -luuid -luxtheme -lversion -lwinhttp -lws2_32
 
 CORE = app/common.c app/load_config.c app/resources.c app/tls_decoy.c app/hops.c \
        goodbyedpi.c proctrack.c
-SOURCE = $(CORE) app/startup.c app/main.c app/setup.c app/service.c app/ipc.c app/dns.c app/ui.c app/ui_dialogs.c
+SOURCE = $(CORE) app/startup.c app/main.c app/setup.c app/service.c app/ipc.c app/dns.c app/doh_proxy.c app/ui.c app/ui_dialogs.c
 OBJECTS = $(SOURCE:%.c=$(BUILD)/%.o)
 VENDOR = vendor/WinDivert.dll vendor/WinDivert64.sys vendor/WinDivert-source.zip vendor/LICENSE vendor/windivert.h
 RESDATA = $(VENDOR) ../LICENSE ../NOTICE
@@ -76,7 +76,7 @@ clean:
 .PHONY: integration-binaries
 integration-binaries: $(BUILD)/tests/probe.exe $(BUILD)/tests/fixture.exe
 
-$(BUILD)/tests/probe.exe: tests/probe.c $(addprefix $(BUILD)/app/,common.o setup.o resources.o dns.o ipc.o load_config.o)
+$(BUILD)/tests/probe.exe: tests/probe.c $(addprefix $(BUILD)/app/,common.o setup.o resources.o dns.o doh_proxy.o ipc.o load_config.o)
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(filter-out -MMD -MP,$(CFLAGS)) $(LDFLAGS) -mconsole $^ $(LDLIBS) -o $@
 

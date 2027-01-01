@@ -758,6 +758,7 @@ static INT_PTR CALLBACK main_proc(HWND window, UINT message, WPARAM w, LPARAM l)
             refresh_rows();
             return TRUE;
         case WM_NOTIFY:
+            if (ui_custom_draw(window, (NMHDR *)l)) return TRUE;
             return list_notification((NMHDR *)l);
         case WM_DRAWITEM:
             if (w == UI_DIVIDER1 || w == UI_DIVIDER2 || w == UI_DIVIDER3)
@@ -820,7 +821,7 @@ static INT_PTR CALLBACK main_proc(HWND window, UINT message, WPARAM w, LPARAM l)
             PostQuitMessage(0);
             return TRUE;
         case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN:
-            return ui_colors(message, w);
+            return ui_colors(message, w, l);
     }
     return FALSE;
 }
@@ -856,6 +857,7 @@ int ui_main(BOOL background)
             preferences(FALSE, &ui.minimize);
             settings_default(&ui.status.settings);
             ui.background = background;
+            ui_init_theme();
             HWND window = CreateDialogParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(DLG_MAIN),
                 NULL, main_proc, 0);
             if (!window) result = GetLastError();

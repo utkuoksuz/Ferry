@@ -9,11 +9,33 @@
 #include <strsafe.h>
 #include <tlhelp32.h>
 #include <uxtheme.h>
+#include <vsstyle.h>
 #include <stdlib.h>
 #include <wchar.h>
 
+#define DARK_BG RGB(32, 32, 32)
+#define DARK_EDIT_BG RGB(38, 38, 38)
+#define DARK_LIST_BG RGB(30, 30, 30)
+#define DARK_TEXT RGB(241, 241, 241)
+#define DARK_MUTED RGB(138, 138, 138)
+
+static DWORD os_build(void)
+{
+    static DWORD cached;
+    if (cached) return cached;
+    OSVERSIONINFOW info = {.dwOSVersionInfoSize = sizeof info};
+    typedef LONG (WINAPI *VersionFn)(OSVERSIONINFOW *);
+    VersionFn version = (VersionFn)(void *)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    cached = version && version(&info) == 0 ? info.dwBuildNumber : 1;
+    return cached;
+}
+
 static BOOL dark_theme(void)
 {
+    /* Windows 10 1903+ (build 18362) and Windows 11 support SetPreferredAppMode
+     * and DarkMode_Explorer controls. Earlier builds stay on the standard theme. */
+    if (os_build() < 18362) return FALSE;
     HIGHCONTRASTW contrast = {.cbSize = sizeof contrast};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
         (contrast.dwFlags & HCF_HIGHCONTRASTON)) return FALSE;
@@ -24,18 +46,74 @@ static BOOL dark_theme(void)
     return !light;
 }
 
+static void allow_dark_window(HWND window, BOOL dark)
+{
+    if (os_build() < 18362 || !window) return;
+    HMODULE uxtheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!uxtheme) return;
+    typedef BOOL (WINAPI *AllowFn)(HWND, BOOL);
+    AllowFn allow = (AllowFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(133));
+    if (allow) allow(window, dark);
+}
+
+static void flush_menu_themes(void)
+{
+    if (os_build() < 18362) return;
+    HMODULE uxtheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!uxtheme) return;
+    typedef void (WINAPI *FlushFn)(void);
+    FlushFn flush = (FlushFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(136));
+    if (flush) flush();
+}
+
+void ui_init_theme(void)
+{
+    if (os_build() < 18362) return;
+    HMODULE uxtheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!uxtheme) uxtheme = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) return;
+    /* PreferredAppMode::AllowDark = 1 (ordinal 135 on Windows 10 1903+ and 11). */
+    typedef int (WINAPI *ModeFn)(int);
+    ModeFn set_mode = (ModeFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(135));
+    if (set_mode) set_mode(1);
+    flush_menu_themes();
+}
+
+static BOOL is_toggle_button(HWND control)
+{
+    LONG_PTR type = GetWindowLongPtrW(control, GWL_STYLE) & BS_TYPEMASK;
+    return type == BS_CHECKBOX || type == BS_AUTOCHECKBOX ||
+        type == BS_3STATE || type == BS_AUTO3STATE ||
+        type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON;
+}
+
 static BOOL CALLBACK theme_child(HWND child, LPARAM dark)
 {
     wchar_t class_name[32];
     if (GetClassNameW(child, class_name, ARRAYSIZE(class_name))) {
+        allow_dark_window(child, (BOOL)dark);
         if (equal_text(class_name, WC_LISTVIEWW)) {
             SetWindowTheme(child, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
-            ListView_SetBkColor(child, dark ? RGB(30, 30, 30) : GetSysColor(COLOR_WINDOW));
-            ListView_SetTextBkColor(child, dark ? RGB(30, 30, 30) : GetSysColor(COLOR_WINDOW));
+            ListView_SetBkColor(child, dark ? DARK_LIST_BG : GetSysColor(COLOR_WINDOW));
+            ListView_SetTextBkColor(child, dark ? DARK_LIST_BG : GetSysColor(COLOR_WINDOW));
             ListView_SetTextColor(child, dark ? RGB(245, 245, 245) : GetSysColor(COLOR_WINDOWTEXT));
-        } else if (equal_text(class_name, L"Button") || equal_text(class_name, L"Edit") ||
-                   equal_text(class_name, L"ComboBox"))
+            HWND header = ListView_GetHeader(child);
+            if (header) {
+                allow_dark_window(header, (BOOL)dark);
+                SetWindowTheme(header, dark ? L"DarkMode_ItemsView" : NULL, NULL);
+            }
+        } else if (equal_text(class_name, L"Button")) {
+            /* DarkMode_Explorer has no dark text style for checkboxes or radio
+             * buttons on Windows 10, leaving their labels black on dark grey.
+             * Keep the standard Button theme for their native box/radio glyphs
+             * and paint their dark background and light text via NM_CUSTOMDRAW. */
+            if (is_toggle_button(child))
+                SetWindowTheme(child, NULL, NULL);
+            else
+                SetWindowTheme(child, dark ? L"DarkMode_Explorer" : NULL, NULL);
+        } else if (equal_text(class_name, L"Edit") || equal_text(class_name, L"ComboBox")) {
             SetWindowTheme(child, dark ? L"DarkMode_Explorer" : NULL, NULL);
+        }
     }
     return TRUE;
 }
@@ -43,22 +121,231 @@ static BOOL CALLBACK theme_child(HWND child, LPARAM dark)
 void ui_theme(HWND dialog)
 {
     BOOL dark = dark_theme();
+    flush_menu_themes();
+    allow_dark_window(dialog, dark);
     if (FAILED(DwmSetWindowAttribute(dialog, 20, &dark, sizeof dark)))
         DwmSetWindowAttribute(dialog, 19, &dark, sizeof dark);
     EnumChildWindows(dialog, theme_child, dark);
-    RedrawWindow(dialog, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    SetWindowPos(dialog, NULL, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RedrawWindow(dialog, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-INT_PTR ui_colors(UINT message, WPARAM param)
+static HBRUSH dark_brush(BOOL edit)
+{
+    static HBRUSH bg, edit_bg;
+    if (edit) {
+        if (!edit_bg) edit_bg = CreateSolidBrush(DARK_EDIT_BG);
+        return edit_bg;
+    }
+    if (!bg) bg = CreateSolidBrush(DARK_BG);
+    return bg;
+}
+
+INT_PTR ui_colors(UINT message, WPARAM w, LPARAM l)
 {
     if (!dark_theme()) return FALSE;
-    HDC dc = (HDC)param;
-    SetTextColor(dc, RGB(241, 241, 241));
-    SetBkColor(dc, RGB(32, 32, 32));
-    SetDCBrushColor(dc, RGB(32, 32, 32));
-    return message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC ||
+    HDC dc = (HDC)w;
+    HWND control = (HWND)l;
+    BOOL edit = message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX;
+    if (!edit && message == WM_CTLCOLORSTATIC && control) {
+        wchar_t class_name[32];
+        if (GetClassNameW(control, class_name, ARRAYSIZE(class_name)) &&
+            equal_text(class_name, L"Edit"))
+            edit = TRUE;
+    }
+    BOOL disabled = control && !IsWindowEnabled(control);
+    SetTextColor(dc, disabled ? DARK_MUTED : DARK_TEXT);
+    SetBkColor(dc, edit ? DARK_EDIT_BG : DARK_BG);
+    if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC ||
         message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN ||
-        message == WM_CTLCOLORLISTBOX ? (INT_PTR)GetStockObject(DC_BRUSH) : FALSE;
+        message == WM_CTLCOLORLISTBOX)
+        return (INT_PTR)dark_brush(edit);
+    return FALSE;
+}
+
+static BOOL draw_dark_toggle(const NMCUSTOMDRAW *cd)
+{
+    HWND hwnd = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    RECT rc = cd->rc;
+    FillRect(dc, &rc, dark_brush(FALSE));
+
+    LONG_PTR type = GetWindowLongPtrW(hwnd, GWL_STYLE) & BS_TYPEMASK;
+    BOOL radio = type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON;
+    BOOL checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    BOOL disabled = !IsWindowEnabled(hwnd);
+    BOOL pressed = (cd->uItemState & CDIS_SELECTED) != 0;
+    BOOL hot = (cd->uItemState & CDIS_HOT) != 0;
+
+    int part = radio ? BP_RADIOBUTTON : BP_CHECKBOX;
+    int offset = disabled ? 3 : pressed ? 2 : hot ? 1 : 0;
+    int state = (checked ? 5 : 1) + offset;
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    SIZE glyph = {MulDiv(13, dpi, 96), MulDiv(13, dpi, 96)};
+    HTHEME theme = OpenThemeData(hwnd, L"Button");
+    if (theme) {
+        SIZE measured;
+        if (SUCCEEDED(GetThemePartSize(theme, dc, part, state, NULL, TS_TRUE, &measured)) &&
+            measured.cx > 0 && measured.cy > 0)
+            glyph = measured;
+    }
+
+    int top = rc.top + (rc.bottom - rc.top - glyph.cy) / 2;
+    RECT box = {rc.left, top, rc.left + glyph.cx, top + glyph.cy};
+    if (theme) {
+        DrawThemeBackground(theme, dc, part, state, &box, NULL);
+        CloseThemeData(theme);
+    } else {
+        UINT style = (radio ? DFCS_BUTTONRADIO : DFCS_BUTTONCHECK) |
+            (checked ? DFCS_CHECKED : 0) | (disabled ? DFCS_INACTIVE : 0);
+        DrawFrameControl(dc, &box, DFC_BUTTON, style);
+    }
+
+    wchar_t label[160] = L"";
+    GetWindowTextW(hwnd, label, ARRAYSIZE(label));
+    HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    HGDIOBJ previous = font ? SelectObject(dc, font) : NULL;
+    int gap = MulDiv(6, dpi, 96);
+    RECT text_rc = {box.right + gap, rc.top, rc.right, rc.bottom};
+    UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+        ((cd->uItemState & CDIS_SHOWKEYBOARDCUES) ? 0 : DT_HIDEPREFIX);
+    int old_mode = SetBkMode(dc, TRANSPARENT);
+    COLORREF old_color = SetTextColor(dc, disabled ? DARK_MUTED : DARK_TEXT);
+    DrawTextW(dc, label, -1, &text_rc, format);
+
+    if ((cd->uItemState & CDIS_FOCUS) && (cd->uItemState & CDIS_SHOWKEYBOARDCUES)) {
+        RECT focus = text_rc;
+        DrawTextW(dc, label, -1, &focus, format | DT_CALCRECT);
+        int text_h = focus.bottom - focus.top;
+        focus.top = rc.top + (rc.bottom - rc.top - text_h) / 2;
+        focus.bottom = focus.top + text_h;
+        InflateRect(&focus, 1, 1);
+        if (focus.right > rc.right) focus.right = rc.right;
+        if (focus.top < rc.top) focus.top = rc.top;
+        if (focus.bottom > rc.bottom) focus.bottom = rc.bottom;
+        SetTextColor(dc, DARK_TEXT);
+        SetBkColor(dc, DARK_BG);
+        DrawFocusRect(dc, &focus);
+    }
+
+    SetTextColor(dc, old_color);
+    SetBkMode(dc, old_mode);
+    if (previous) SelectObject(dc, previous);
+    return TRUE;
+}
+
+static BOOL draw_dark_pushbutton(const NMCUSTOMDRAW *cd)
+{
+    HWND hwnd = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    RECT rc = cd->rc;
+    BOOL disabled = !IsWindowEnabled(hwnd);
+    BOOL pressed = (cd->uItemState & CDIS_SELECTED) != 0;
+    BOOL hot = (cd->uItemState & CDIS_HOT) != 0;
+    BOOL focused = (cd->uItemState & CDIS_FOCUS) != 0;
+    BOOL def = (GetWindowLongPtrW(hwnd, GWL_STYLE) & BS_TYPEMASK) == BS_DEFPUSHBUTTON;
+
+    COLORREF fill_color = disabled ? RGB(42, 42, 42) :
+        pressed ? RGB(44, 44, 44) :
+        hot ? RGB(68, 68, 68) : RGB(54, 54, 54);
+    COLORREF border_color = disabled ? RGB(64, 64, 64) :
+        (focused || def) ? RGB(118, 172, 240) :
+        hot ? RGB(112, 112, 112) : RGB(86, 86, 86);
+
+    FillRect(dc, &rc, dark_brush(FALSE));
+    HPEN pen = CreatePen(PS_SOLID, 1, border_color);
+    HBRUSH fill = CreateSolidBrush(fill_color);
+    HGDIOBJ old_pen = pen ? SelectObject(dc, pen) : NULL;
+    HGDIOBJ old_brush = fill ? SelectObject(dc, fill) : NULL;
+    int radius = os_build() >= 22000 ? 6 : 2;
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    if (old_brush) SelectObject(dc, old_brush);
+    if (old_pen) SelectObject(dc, old_pen);
+    if (fill) DeleteObject(fill);
+    if (pen) DeleteObject(pen);
+
+    wchar_t label[160] = L"";
+    GetWindowTextW(hwnd, label, ARRAYSIZE(label));
+    HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    HGDIOBJ old_font = font ? SelectObject(dc, font) : NULL;
+    UINT format = DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+        ((cd->uItemState & CDIS_SHOWKEYBOARDCUES) ? 0 : DT_HIDEPREFIX);
+    int old_mode = SetBkMode(dc, TRANSPARENT);
+    COLORREF old_color = SetTextColor(dc, disabled ? DARK_MUTED : DARK_TEXT);
+    RECT text_rc = rc;
+    InflateRect(&text_rc, -4, -2);
+    DrawTextW(dc, label, -1, &text_rc, format);
+
+    if (focused && (cd->uItemState & CDIS_SHOWKEYBOARDCUES)) {
+        RECT focus = rc;
+        InflateRect(&focus, -3, -3);
+        SetTextColor(dc, DARK_TEXT);
+        SetBkColor(dc, fill_color);
+        DrawFocusRect(dc, &focus);
+    }
+
+    SetTextColor(dc, old_color);
+    SetBkMode(dc, old_mode);
+    if (old_font) SelectObject(dc, old_font);
+    return TRUE;
+}
+
+BOOL ui_custom_draw(HWND dialog, NMHDR *notice)
+{
+    if (!dark_theme() || notice->code != NM_CUSTOMDRAW) return FALSE;
+    wchar_t class_name[32];
+    if (!GetClassNameW(notice->hwndFrom, class_name, ARRAYSIZE(class_name))) return FALSE;
+    const NMCUSTOMDRAW *cd = (const NMCUSTOMDRAW *)notice;
+
+    if (equal_text(class_name, L"Button")) {
+        if (cd->dwDrawStage != CDDS_PREPAINT) return FALSE;
+        BOOL drawn = is_toggle_button(notice->hwndFrom) ?
+            draw_dark_toggle(cd) : draw_dark_pushbutton(cd);
+        if (drawn) {
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (equal_text(class_name, WC_LISTVIEWW)) {
+        NMLVCUSTOMDRAW *lv = (NMLVCUSTOMDRAW *)notice;
+        if (lv->nmcd.dwDrawStage == CDDS_PREPAINT) {
+            if (!IsWindowEnabled(notice->hwndFrom)) {
+                RECT client;
+                GetClientRect(notice->hwndFrom, &client);
+                HBRUSH fill = CreateSolidBrush(DARK_LIST_BG);
+                if (fill) {
+                    FillRect(lv->nmcd.hdc, &client, fill);
+                    DeleteObject(fill);
+                }
+            }
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_NOTIFYITEMDRAW);
+            return TRUE;
+        }
+        if (lv->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+            lv->clrText = IsWindowEnabled(notice->hwndFrom) ? RGB(245, 245, 245) : DARK_MUTED;
+            lv->clrTextBk = DARK_LIST_BG;
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_NEWFONT);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (equal_text(class_name, WC_HEADERW)) {
+        if (cd->dwDrawStage == CDDS_PREPAINT) {
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_NOTIFYITEMDRAW);
+            return TRUE;
+        }
+        if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+            SetTextColor(cd->hdc, DARK_TEXT);
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_NEWFONT);
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 BOOL ui_draw_divider(const DRAWITEMSTRUCT *item)
@@ -333,8 +620,12 @@ static INT_PTR CALLBACK picker_proc(HWND dialog, UINT message, WPARAM w, LPARAM 
             ui_theme(dialog);
             return TRUE;
         case WM_NOTIFY:
+            if (ui_custom_draw(dialog, (NMHDR *)l)) return TRUE;
             if (((NMHDR *)l)->idFrom == RUN_LIST && ((NMHDR *)l)->code == NM_DBLCLK)
                 SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+            return FALSE;
+        case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
+            ui_theme(dialog);
             return FALSE;
         case WM_COMMAND:
             if (LOWORD(w) == IDCANCEL) {
@@ -351,7 +642,7 @@ static INT_PTR CALLBACK picker_proc(HWND dialog, UINT message, WPARAM w, LPARAM 
             }
             break;
         case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN:
-            return ui_colors(message, w);
+            return ui_colors(message, w, l);
     }
     return FALSE;
 }
@@ -508,6 +799,8 @@ static INT_PTR CALLBACK advanced_proc(HWND dialog, UINT message, WPARAM w, LPARA
         case UI_DPI_LAYOUT:
             adapter_columns(GetDlgItem(dialog, ADV_ADAPTERS));
             return TRUE;
+        case WM_NOTIFY:
+            return ui_custom_draw(dialog, (NMHDR *)l);
         case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
             ui_theme(dialog);
             return FALSE;
@@ -542,7 +835,7 @@ static INT_PTR CALLBACK advanced_proc(HWND dialog, UINT message, WPARAM w, LPARA
             break;
         case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT:
         case WM_CTLCOLORBTN: case WM_CTLCOLORLISTBOX:
-            return ui_colors(message, w);
+            return ui_colors(message, w, l);
     }
     return FALSE;
 }
@@ -588,8 +881,13 @@ static INT_PTR CALLBACK properties_proc(HWND dialog, UINT message, WPARAM w, LPA
                 return TRUE;
             }
             break;
+        case WM_NOTIFY:
+            return ui_custom_draw(dialog, (NMHDR *)l);
+        case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
+            ui_theme(dialog);
+            return FALSE;
         case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORBTN:
-            return ui_colors(message, w);
+            return ui_colors(message, w, l);
     }
     return FALSE;
 }
@@ -689,8 +987,13 @@ static INT_PTR CALLBACK logs_proc(HWND dialog, UINT message, WPARAM w, LPARAM l)
                 return TRUE;
             }
             break;
+        case WM_NOTIFY:
+            return ui_custom_draw(dialog, (NMHDR *)l);
+        case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
+            ui_theme(dialog);
+            return FALSE;
         case WM_CTLCOLORDLG: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORBTN:
-            return ui_colors(message, w);
+            return ui_colors(message, w, l);
     }
     return FALSE;
 }

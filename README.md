@@ -16,7 +16,7 @@ To uninstall, use **Settings → Uninstall** or Windows **Installed apps**. Any 
 
 ## Limits
 
-- Windows 11 x64. Windows 10 x64 mostly works, but DoH needs Windows 11.
+- Windows 10 (2004+) and Windows 11 x64. Windows 11 uses native Windows DoH; Windows 10 uses Ferry's built-in local Cloudflare DoH proxy while the service is running.
 - TCP only. Discord voice and anything using QUIC isn't touched.
 - Not code-signed yet, so SmartScreen will warn on first run.
 

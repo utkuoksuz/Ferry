@@ -306,6 +306,7 @@ finish:
         ExitProcess(ERROR_TIMEOUT);
     AcquireSRWLockExclusive(&service.lock);
     stop_engine();
+    dns_shutdown();
     ReleaseSRWLockExclusive(&service.lock);
     if (!result) result = service.ipc_error;
     log_event(L"Service stopped", result);

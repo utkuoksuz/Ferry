@@ -1,4 +1,5 @@
 #include "dns.h"
+#include "doh_proxy.h"
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <lm.h>
@@ -7,8 +8,11 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-/* Windows SDK netioapi.h v3 ABI. Load the functions dynamically so packet
- * bypass can also run on Windows versions without the native DoH API. */
+/* Windows SDK netioapi.h v1/v3 ABI. Load the functions dynamically so packet
+ * bypass can also run on Windows versions without the interface DNS API.
+ * Windows 11 (build >= 22000) uses native v3 DoH. Windows 10 (build >= 19041)
+ * uses v1 interface DNS pointing to Ferry's local Cloudflare DoH proxy. */
+#define DNS_V1 1
 #define DNS_V3 3
 #define DNS_IPV6 0x0001u
 #define DNS_NAMESERVER 0x0002u
@@ -77,6 +81,7 @@ static const wchar_t endpoint[] = L"https://cloudflare-dns.com/dns-query";
 static const wchar_t *resolvers[] = {
     L"1.1.1.1,1.0.0.1", L"2606:4700:4700::1111,2606:4700:4700::1001"
 };
+static const wchar_t *proxy_resolvers[] = {L"127.0.0.1", L"::1"};
 
 static DnsApi dns_api(void)
 {
@@ -89,7 +94,7 @@ static DnsApi dns_api(void)
     };
 }
 
-BOOL dns_supported(void)
+static BOOL dns_native(void)
 {
     OSVERSIONINFOW info = {.dwOSVersionInfoSize = sizeof info};
     typedef LONG (WINAPI *VersionFn)(OSVERSIONINFOW *);
@@ -97,6 +102,22 @@ BOOL dns_supported(void)
     DnsApi api = dns_api();
     return version && version(&info) == 0 && info.dwBuildNumber >= 22000 &&
         api.get && api.set && api.release;
+}
+
+BOOL dns_supported(void)
+{
+    DnsApi api = dns_api();
+    return api.get && api.set && api.release;
+}
+
+static void flush_resolver_cache(void)
+{
+    HMODULE lib = LoadLibraryExW(L"dnsapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    typedef BOOL (WINAPI *FlushFn)(void);
+    FlushFn flush = (FlushFn)(void *)GetProcAddress(lib, "DnsFlushResolverCache");
+    if (flush) flush();
+    FreeLibrary(lib);
 }
 
 static BOOL physical(const MIB_IF_ROW2 *row)
@@ -204,10 +225,10 @@ static DWORD registry_names(GUID adapter, unsigned family, wchar_t out[SERVER_TE
     return canon_names(names, family, out, &count);
 }
 
-static DWORD read_family(const DnsApi *api, GUID adapter, unsigned family, Family *out)
+static DWORD read_family(const DnsApi *api, BOOL native, GUID adapter, unsigned family, Family *out)
 {
     ZeroMemory(out, sizeof *out);
-    NativeSettings data = {.version = DNS_V3, .flags = family ? DNS_IPV6 : 0};
+    NativeSettings data = {.version = native ? DNS_V3 : DNS_V1, .flags = family ? DNS_IPV6 : 0};
     DWORD error = api->get(adapter, &data);
     if (error) return error;
 
@@ -218,35 +239,37 @@ static DWORD read_family(const DnsApi *api, GUID adapter, unsigned family, Famil
         error = registry_names(adapter, family, registry);
         if (!error && !equal_text(registry, out->names)) error = ERROR_INVALID_DATA;
     }
-    if (!error && ((data.profile && *data.profile) || data.profile_count))
+    if (!error && ((data.profile && *data.profile) || (native && data.profile_count)))
         error = ERROR_ACCESS_DISABLED_BY_POLICY;
-    if (!error && (data.property_count > count || (data.property_count && !data.properties)))
-        error = ERROR_INVALID_DATA;
-    for (ULONG i = 0; !error && i < data.property_count; ++i) {
-        const NativeProperty *p = &data.properties[i];
-        if (p->type != DNS_PROPERTY_DOH || p->version != 1 || !p->property.doh ||
-            p->index >= count)
+    if (native) {
+        if (!error && (data.property_count > count || (data.property_count && !data.properties)))
             error = ERROR_INVALID_DATA;
-        else {
-            /* Store by resolver order to make verification independent of API order. */
-            Encryption *entry = &out->entries[p->index];
-            if (entry->flags || entry->url[0]) {
+        for (ULONG i = 0; !error && i < data.property_count; ++i) {
+            const NativeProperty *p = &data.properties[i];
+            if (p->type != DNS_PROPERTY_DOH || p->version != 1 || !p->property.doh ||
+                p->index >= count)
                 error = ERROR_INVALID_DATA;
-                break;
+            else {
+                /* Store by resolver order to make verification independent of API order. */
+                Encryption *entry = &out->entries[p->index];
+                if (entry->flags || entry->url[0]) {
+                    error = ERROR_INVALID_DATA;
+                    break;
+                }
+                entry->index = p->index;
+                entry->flags = p->property.doh->flags;
+                if (!entry->flags || (p->property.doh->url &&
+                    FAILED(StringCchCopyW(entry->url, ARRAYSIZE(entry->url), p->property.doh->url))))
+                    error = ERROR_INVALID_DATA;
+                ++out->count;
             }
-            entry->index = p->index;
-            entry->flags = p->property.doh->flags;
-            if (!entry->flags || (p->property.doh->url &&
-                FAILED(StringCchCopyW(entry->url, ARRAYSIZE(entry->url), p->property.doh->url))))
-                error = ERROR_INVALID_DATA;
-            ++out->count;
         }
     }
     api->release(&data);
     return error;
 }
 
-static void cloudflare(Family *state, unsigned family)
+static void cloudflare_native(Family *state, unsigned family)
 {
     ZeroMemory(state, sizeof *state);
     ULONG count;
@@ -259,6 +282,19 @@ static void cloudflare(Family *state, unsigned family)
     }
 }
 
+static void cloudflare_proxy(Family *state, unsigned family)
+{
+    ZeroMemory(state, sizeof *state);
+    ULONG count;
+    canon_names(proxy_resolvers[family], family, state->names, &count);
+}
+
+static void desired_family(Family *state, BOOL native, unsigned family)
+{
+    if (native) cloudflare_native(state, family);
+    else cloudflare_proxy(state, family);
+}
+
 static BOOL same_family(const Family *a, const Family *b)
 {
     if (!equal_text(a->names, b->names) || a->count != b->count) return FALSE;
@@ -269,29 +305,34 @@ static BOOL same_family(const Family *a, const Family *b)
     return TRUE;
 }
 
-static DWORD write_family(const DnsApi *api, GUID adapter, unsigned family, Family *want,
-    const Family *previous)
+static DWORD write_family(const DnsApi *api, BOOL native, GUID adapter, unsigned family,
+    Family *want, const Family *previous)
 {
     NativeProperty properties[MAX_SERVERS] = {0};
     NativeDoh doh[MAX_SERVERS] = {0};
     ULONG n = 0;
-    for (size_t i = 0; i < MAX_SERVERS; ++i) {
-        Encryption *entry = &want->entries[i];
-        if (!entry->flags) continue;
-        doh[n] = (NativeDoh){entry->url[0] ? entry->url : NULL, entry->flags};
-        properties[n].version = 1;
-        properties[n].index = entry->index;
-        properties[n].type = DNS_PROPERTY_DOH;
-        properties[n].property.doh = &doh[n];
-        ++n;
+    if (native) {
+        for (size_t i = 0; i < MAX_SERVERS; ++i) {
+            Encryption *entry = &want->entries[i];
+            if (!entry->flags) continue;
+            doh[n] = (NativeDoh){entry->url[0] ? entry->url : NULL, entry->flags};
+            properties[n].version = 1;
+            properties[n].index = entry->index;
+            properties[n].type = DNS_PROPERTY_DOH;
+            properties[n].property.doh = &doh[n];
+            ++n;
+        }
     }
-    NativeSettings data = {.version = DNS_V3,
-        .flags = DNS_NAMESERVER | (family ? DNS_IPV6 : 0) | (*want->names ? DNS_DOH : 0),
-        .names = want->names, .property_count = n, .properties = n ? properties : NULL};
+    NativeSettings data = {.version = native ? DNS_V3 : DNS_V1,
+        .flags = DNS_NAMESERVER | (family ? DNS_IPV6 : 0) |
+            (native && *want->names ? DNS_DOH : 0),
+        .names = want->names,
+        .property_count = native ? n : 0,
+        .properties = native && n ? properties : NULL};
     DWORD error = api->set(adapter, &data);
     if (error) return error;
     Family observed;
-    error = read_family(api, adapter, family, &observed);
+    error = read_family(api, native, adapter, family, &observed);
     if (!error && !same_family(want, &observed)) error = ERROR_INVALID_DATA;
     if (error && previous) {
         /* If the native write succeeded but verification could not read back
@@ -299,10 +340,10 @@ static DWORD write_family(const DnsApi *api, GUID adapter, unsigned family, Fami
          * immediate rollback. Avoid overwriting a different resolver list. */
         wchar_t current[SERVER_TEXT];
         if (!registry_names(adapter, family, current) && equal_text(current, want->names)) {
-            if (read_family(api, adapter, family, &observed) ||
+            if (read_family(api, native, adapter, family, &observed) ||
                 !same_family(&observed, want)) {
                 Family prior = *previous;
-                DWORD rollback = write_family(api, adapter, family, &prior, NULL);
+                DWORD rollback = write_family(api, native, adapter, family, &prior, NULL);
                 if (rollback) log_event(L"DNS write verification rollback", rollback);
             }
         }
@@ -363,17 +404,18 @@ static DWORD save_journal(const Journal *j)
     return GetLastError();
 }
 
-static DWORD restore_adapter(const DnsApi *api, Backup *backup)
+static DWORD restore_adapter(const DnsApi *api, BOOL native, Backup *backup)
 {
     DWORD first_error = ERROR_SUCCESS;
     for (unsigned family = 0; family < 2; ++family) {
-        Family current, desired;
-        cloudflare(&desired, family);
+        Family current, native_want, proxy_want;
+        cloudflare_native(&native_want, family);
+        cloudflare_proxy(&proxy_want, family);
         Family *prior = &backup->original[family];
-        DWORD error = read_family(api, backup->id, family, &current);
+        DWORD error = read_family(api, native, backup->id, family, &current);
         if (!error && !same_family(&current, prior)) {
-            if (same_family(&current, &desired))
-                error = write_family(api, backup->id, family, prior, NULL);
+            if (same_family(&current, &native_want) || same_family(&current, &proxy_want))
+                error = write_family(api, native, backup->id, family, prior, NULL);
             else
                 error = ERROR_REVISION_MISMATCH;
         }
@@ -382,7 +424,8 @@ static DWORD restore_adapter(const DnsApi *api, Backup *backup)
     return first_error;
 }
 
-static DWORD apply_adapter(const DnsApi *api, Journal *j, const Adapter *adapter, DWORD *verified)
+static DWORD apply_adapter(const DnsApi *api, BOOL native, BOOL apply_ipv6,
+    Journal *j, const Adapter *adapter, DWORD *verified)
 {
     Backup *backup = NULL, *empty = NULL;
     for (size_t i = 0; i < MAX_ADAPTERS; ++i) {
@@ -395,9 +438,12 @@ static DWORD apply_adapter(const DnsApi *api, Journal *j, const Adapter *adapter
 
     Family current[2], wanted[2];
     for (unsigned family = 0; family < 2; ++family) {
-        DWORD error = read_family(api, adapter->id, family, &current[family]);
+        DWORD error = read_family(api, native, adapter->id, family, &current[family]);
         if (error) return error;
-        cloudflare(&wanted[family], family);
+        if (family == 1 && !apply_ipv6)
+            wanted[family] = current[family];
+        else
+            desired_family(&wanted[family], native, family);
         if (backup && !same_family(&current[family], &wanted[family]) &&
             (backup->applied || !same_family(&current[family], &backup->original[family])))
             return ERROR_REVISION_MISMATCH;
@@ -419,11 +465,11 @@ static DWORD apply_adapter(const DnsApi *api, Journal *j, const Adapter *adapter
         /* Check again immediately before writing to reduce the chance of
          * overwriting concurrent edits from the Windows settings UI. */
         Family observed;
-        DWORD error = read_family(api, adapter->id, family, &observed);
+        DWORD error = read_family(api, native, adapter->id, family, &observed);
         if (!error && !same_family(&observed, &current[family])) error = ERROR_REVISION_MISMATCH;
-        if (!error) error = write_family(api, adapter->id, family, &wanted[family], &current[family]);
+        if (!error) error = write_family(api, native, adapter->id, family, &wanted[family], &current[family]);
         if (error) {
-            DWORD rollback = restore_adapter(api, backup);
+            DWORD rollback = restore_adapter(api, native, backup);
             if (rollback) log_event(L"DNS rollback pending", rollback);
             return error;
         }
@@ -433,7 +479,7 @@ static DWORD apply_adapter(const DnsApi *api, Journal *j, const Adapter *adapter
         DWORD error = save_journal(j);
         if (error) {
             backup->applied = 0;
-            DWORD rollback = restore_adapter(api, backup);
+            DWORD rollback = restore_adapter(api, native, backup);
             if (rollback) log_event(L"DNS rollback pending", rollback);
             return error;
         }
@@ -454,6 +500,7 @@ void dns_sync(const Settings *settings, DnsStatus *status)
 {
     ZeroMemory(status, sizeof *status);
     status->supported = dns_supported();
+    BOOL native = dns_native();
     Journal *journal = malloc(sizeof *journal);
     if (!journal) {
         status->error = ERROR_NOT_ENOUGH_MEMORY;
@@ -470,7 +517,7 @@ void dns_sync(const Settings *settings, DnsStatus *status)
     for (size_t i = 0; i < MAX_ADAPTERS; ++i) {
         Backup *backup = &journal->backups[i];
         if (!backup->valid || selected(settings, &backup->id)) continue;
-        error = status->supported ? restore_adapter(&api, backup) : ERROR_NOT_SUPPORTED;
+        error = status->supported ? restore_adapter(&api, native, backup) : ERROR_NOT_SUPPORTED;
         if (error) {
             ++status->pending;
             if (!status->error) status->error = error;
@@ -487,9 +534,11 @@ void dns_sync(const Settings *settings, DnsStatus *status)
         if (!status->supported) status->error = ERROR_NOT_SUPPORTED;
         else if (managed()) status->error = ERROR_ACCESS_DISABLED_BY_POLICY;
         else {
+            BOOL apply_ipv6 = TRUE;
+            if (!native) status->error = doh_proxy_start(&apply_ipv6);
             Adapter adapters[64];
-            size_t count;
-            status->error = dns_list(adapters, ARRAYSIZE(adapters), &count);
+            size_t count = 0;
+            if (!status->error) status->error = dns_list(adapters, ARRAYSIZE(adapters), &count);
             for (DWORD i = 0; !status->error && i < settings->adapter_count; ++i) {
                 const Adapter *adapter = NULL;
                 for (size_t k = 0; k < count; ++k)
@@ -497,10 +546,15 @@ void dns_sync(const Settings *settings, DnsStatus *status)
                         adapter = &adapters[k];
                         break;
                     }
-                status->error = adapter ? apply_adapter(&api, journal, adapter, &status->verified) :
+                status->error = adapter ?
+                    apply_adapter(&api, native, apply_ipv6, journal, adapter, &status->verified) :
                     ERROR_NOT_FOUND;
             }
+            if (!status->error && status->verified) flush_resolver_cache();
         }
+    } else if (!settings->doh) {
+        if (changed) flush_resolver_cache();
+        if (!native && !status->pending) doh_proxy_stop();
     }
 
 done:
@@ -521,6 +575,18 @@ void dns_verify(const Settings *settings, DnsStatus *status)
         return;
     }
 
+    BOOL native = dns_native();
+    BOOL check_ipv6 = TRUE;
+    if (!native) {
+        if (!doh_proxy_running()) {
+            status->error = ERROR_NOT_READY;
+            return;
+        }
+        status->error = doh_proxy_probe();
+        if (status->error) return;
+        check_ipv6 = doh_proxy_has_ipv6();
+    }
+
     Adapter adapters[64];
     size_t count = 0;
     status->error = dns_list(adapters, ARRAYSIZE(adapters), &count);
@@ -534,9 +600,10 @@ void dns_verify(const Settings *settings, DnsStatus *status)
             }
         if (!adapter || !adapter->connected) continue;
         for (unsigned family = 0; family < 2; ++family) {
+            if (family == 1 && !check_ipv6) continue;
             Family current, expected;
-            cloudflare(&expected, family);
-            status->error = read_family(&api, adapter->id, family, &current);
+            desired_family(&expected, native, family);
+            status->error = read_family(&api, native, adapter->id, family, &current);
             if (!status->error && !same_family(&current, &expected))
                 status->error = ERROR_REVISION_MISMATCH;
             if (status->error) break;
@@ -545,11 +612,24 @@ void dns_verify(const Settings *settings, DnsStatus *status)
     }
 }
 
+void dns_shutdown(void)
+{
+    if (dns_native()) return;
+    if (doh_proxy_running()) {
+        Settings off = {0};
+        DnsStatus status;
+        dns_sync(&off, &status);
+        if (status.error) log_event(L"DNS shutdown restore", status.error);
+        doh_proxy_stop();
+    }
+}
+
 DWORD dns_uninstall(void)
 {
     Settings off = {0};
     DnsStatus status;
     dns_sync(&off, &status);
+    doh_proxy_stop();
     return status.error;
 }
 
